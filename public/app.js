@@ -1,15 +1,17 @@
-// v0.8.0 - JSON 루틴 + MoveNet 실시간 코칭
+// v0.8.2 - MoveNet 안정화 + 로딩 진단 + 실시간 코칭
 let routineJSON = null, detector, paused = false, rafId = null, ctx, video, overlay;
 
 document.addEventListener("DOMContentLoaded", () => {
-  ["#step2", "#step3", "#sessionArea"].forEach(sel => document.querySelector(sel)?.classList.add("hidden"));
+  ["#step2", "#step3", "#sessionArea"].forEach(sel =>
+    document.querySelector(sel)?.classList.add("hidden")
+  );
   document.getElementById("toStep2").onclick = () => showStep(2);
   document.getElementById("back1").onclick = () => showStep(1);
   document.getElementById("requestRoutine").onclick = requestRoutine;
   showStep(1);
 });
 
-// ✅ 사용자 입력값을 수집하는 함수 (추가됨)
+// ✅ 사용자 입력값 수집
 function collectUserInput() {
   const eq = Array.from(document.querySelectorAll(".eq:checked")).map(e => e.value);
   const iss = Array.from(document.querySelectorAll(".iss:checked")).map(e => e.value);
@@ -44,7 +46,7 @@ async function requestRoutine() {
     });
     routineJSON = await res.json();
     renderRoutineCards(routineJSON.schedule);
-    localStorage.setItem("ai_routine_v080", JSON.stringify(routineJSON));
+    localStorage.setItem("ai_routine_v082", JSON.stringify(routineJSON));
     showStep(3);
     speak("맞춤 루틴이 준비됐습니다. 시작할 요일을 선택하세요.");
   } catch (e) {
@@ -148,24 +150,72 @@ function angle(a, b, c) {
   return Math.acos(Math.max(-1, Math.min(1, dot / (m1 * m2)))) * 180 / Math.PI;
 }
 
+// ✅ 카메라 + MoveNet 초기화 (안정화)
 async function startCamera() {
   video = document.getElementById("video");
   overlay = document.getElementById("overlay");
   ctx = overlay.getContext("2d");
-  const s = await navigator.mediaDevices.getUserMedia({ video: true });
-  video.srcObject = s;
-  await video.play();
-  overlay.width = video.videoWidth;
-  overlay.height = video.videoHeight;
+
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ video: true });
+    video.srcObject = stream;
+    await video.play();
+  } catch (err) {
+    alert("카메라 접근 권한이 필요합니다.");
+    console.error("❌ Camera access failed:", err);
+    return;
+  }
+
+  await new Promise(resolve => {
+    if (video.readyState >= 2) resolve();
+    else video.onloadedmetadata = resolve;
+  });
+
+  overlay.width = video.videoWidth || 640;
+  overlay.height = video.videoHeight || 480;
+  console.log("🎥 Video ready:", overlay.width, overlay.height);
+
+  try {
+    const backend = tf.getBackend();
+    console.log("🧠 TensorFlow backend:", backend);
+  } catch (e) {
+    console.warn("⚠️ TensorFlow backend unavailable:", e);
+  }
+
   const model = poseDetection.SupportedModels.MoveNet;
-  detector = await poseDetection.createDetector(model, { modelType: poseDetection.movenet.modelType.SINGLEPOSE_LIGHTNING });
+  try {
+    detector = await poseDetection.createDetector(model, {
+      modelType: poseDetection.movenet.modelType.SINGLEPOSE_LIGHTNING,
+      enableSmoothing: true
+    });
+    console.log("✅ MoveNet loaded successfully");
+  } catch (err) {
+    console.error("❌ MoveNet load failed:", err);
+    alert("AI 포즈 인식 모델을 불러오지 못했습니다. 잠시 후 다시 시도해주세요.");
+    return;
+  }
+
+  console.log("🚀 Pose detection started");
 }
 
+// ✅ 자세 감지 루프
 async function coachLoop(exName) {
   if (!detector || paused) return;
-  const poses = await detector.estimatePoses(video);
+
+  let poses;
+  try {
+    poses = await detector.estimatePoses(video);
+  } catch (e) {
+    console.error("❌ Pose estimation failed:", e);
+    return requestAnimationFrame(() => coachLoop(exName));
+  }
+
   const p = poses[0];
-  if (!p) return requestAnimationFrame(() => coachLoop(exName));
+  if (!p || !p.keypoints) {
+    console.warn("⚠️ No pose detected");
+    return requestAnimationFrame(() => coachLoop(exName));
+  }
+
   ctx.clearRect(0, 0, overlay.width, overlay.height);
   p.keypoints.forEach(k => {
     if (k.score > 0.4) {
@@ -175,6 +225,7 @@ async function coachLoop(exName) {
       ctx.fill();
     }
   });
+
   const kp = {};
   p.keypoints.forEach(k => (kp[k.name] = { x: k.x, y: k.y, score: k.score }));
   const guide = PoseGuide[normalizeExercise(exName)] || PoseGuide.generic;
@@ -186,6 +237,7 @@ async function coachLoop(exName) {
     knee: kp["left_knee"] || kp["right_knee"],
     ankle: kp["left_ankle"] || kp["right_ankle"]
   });
+
   const fb = document.getElementById("feedback");
   fb.textContent = msg;
   fb.className = `feedback ${lvl}`;
